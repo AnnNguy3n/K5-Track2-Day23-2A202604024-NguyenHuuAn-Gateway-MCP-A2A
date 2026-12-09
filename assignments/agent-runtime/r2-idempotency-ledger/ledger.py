@@ -11,7 +11,8 @@ Lời giải của nền tảng — sổ ledger bền, không hết hạn:
   Retry gặp pending → ĐỐI SOÁT với API (find_by_reference) trước khi gọi lại.
   Cùng key nhưng payload khác → IdempotencyConflict (giống Stripe trả lỗi 400).
 
-Việc cần làm (tìm TODO): make_key, Ledger (get / put_pending / mark_done), issue_refund_once.
+Em mã hoá cặp (workflow_id, step) thành một mảng JSON để hai cặp khác nhau
+vẫn có key riêng khi ID hoặc tên bước chứa dấu hai chấm.
 
 Tự chấm:  pytest -v
 """
@@ -56,36 +57,66 @@ class IdempotencyConflict(Exception):
 def make_key(workflow_id: str, step: str) -> str:
     """Key TẤT ĐỊNH cho một bước của một workflow: retry phải ra đúng key cũ.
     (Đừng dùng uuid4() hay thời gian — mỗi lần retry sẽ ra key mới.)"""
-    # TODO R2.1
-    raise NotImplementedError("TODO R2.1: make_key")
+    return json.dumps([workflow_id, step], separators=(",", ":"))
 
 
 class Ledger:
     def __init__(self, db_path: str) -> None:
         self._db = sqlite3.connect(db_path)
-        # TODO R2.2: tạo bảng ledger nếu chưa có: key (khoá chính), payload (JSON), status, result (JSON)
+        with self._db:
+            self._db.execute("""
+                CREATE TABLE IF NOT EXISTS ledger (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    payload TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'done')),
+                    result TEXT
+                )
+            """)
 
     def get(self, key: str) -> dict | None:
         """None nếu chưa có key; ngược lại {"payload": dict, "status": "pending"|"done", "result": dict|None}."""
-        # TODO R2.3
-        raise NotImplementedError("TODO R2.3: Ledger.get")
+        row = self._db.execute(
+            "SELECT payload, status, result FROM ledger WHERE key = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+
+        payload_json, status, result_json = row
+        return {
+            "payload": json.loads(payload_json),
+            "status": status,
+            "result": json.loads(result_json) if result_json is not None else None,
+        }
 
     def put_pending(self, key: str, payload: dict) -> None:
         """Ghi ý định: dòng mới với status 'pending'. Nhớ commit()."""
-        # TODO R2.4
-        raise NotImplementedError("TODO R2.4: Ledger.put_pending")
+        with self._db:
+            self._db.execute(
+                "INSERT INTO ledger (key, payload, status) VALUES (?, ?, 'pending')",
+                (key, json.dumps(payload)),
+            )
 
     def mark_done(self, key: str, result: dict) -> None:
         """Chuyển dòng sang 'done' và lưu kết quả. Nhớ commit()."""
-        # TODO R2.5
-        raise NotImplementedError("TODO R2.5: Ledger.mark_done")
+        with self._db:
+            self._db.execute(
+                "UPDATE ledger SET status = 'done', result = ? WHERE key = ?",
+                (json.dumps(result), key),
+            )
 
     def close(self) -> None:
         self._db.close()
 
 
-def issue_refund_once(ledger: Ledger, api: PaymentAPI, key: str, order_id: str, amount: int,
-                      now: float) -> dict:
+def issue_refund_once(
+    ledger: Ledger,
+    api: PaymentAPI,
+    key: str,
+    order_id: str,
+    amount: int,
+    now: float,
+) -> dict:
     """Hoàn tiền đúng một lần cho `key`, kể cả khi bị gọi lại nhiều lần / sau khi worker chết.
 
     payload = {"order_id": order_id, "amount": amount}
@@ -97,5 +128,22 @@ def issue_refund_once(ledger: Ledger, api: PaymentAPI, key: str, order_id: str, 
             không thấy                     → gọi API rồi mark_done
     Luôn truyền idempotency_key=key khi gọi api.refund(...).
     """
-    # TODO R2.6
-    raise NotImplementedError("TODO R2.6: issue_refund_once")
+    payload = {"order_id": order_id, "amount": amount}
+    entry = ledger.get(key)
+    result = None
+
+    if entry is None:
+        ledger.put_pending(key, payload)
+    else:
+        if entry["payload"] != payload:
+            raise IdempotencyConflict(f"Payload khác với lần đầu cho key {key!r}")
+        if entry["status"] == "done":
+            return entry["result"]
+
+        result = api.find_by_reference(key)
+
+    if result is None:
+        result = api.refund(order_id, amount, now=now, idempotency_key=key)
+
+    ledger.mark_done(key, result)
+    return result
